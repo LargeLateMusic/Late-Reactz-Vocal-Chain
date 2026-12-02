@@ -1,0 +1,32 @@
+name: Build plugin (Mac)
+on:
+  push:
+    branches: [main, autotune-v1]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up the build
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build AU and VST3
+        run: cmake --build build --config Release --target LateReactzAutoTune_AU --target LateReactzAutoTune_VST3 -j 4
+      - name: Validate with auval
+        continue-on-error: true
+        run: |
+          killall -9 AudioComponentRegistrar || true
+          auval -v aufx Atun Lrtz
+      - name: Zip unsigned artifacts (testing only, NOT signed/notarized)
+        run: |
+          mkdir -p out
+          AU=$(find build -name "*.component" -type d | head -n 1)
+          VST3=$(find build -name "*.vst3" -type d | head -n 1)
+          ditto -c -k --keepParent "$AU" out/LateReactzAutoTune-AudioUnit.zip
+          ditto -c -k --keepParent "$VST3" out/LateReactzAutoTune-VST3.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LateReactzAutoTune-Mac-unsigned
+          path: out/*.zip
