@@ -1,0 +1,5 @@
+build/
+*.component/
+*.vst3/
+out/
+.DS_Store
