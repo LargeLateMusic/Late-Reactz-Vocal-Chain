@@ -83,6 +83,7 @@ AutoTuneAudioProcessorEditor::AutoTuneAudioProcessorEditor (AutoTuneAudioProcess
     addKnob ("retuneSpeed", "Retune Speed", "How fast the pitch snaps to the note. Slow = natural, gentle glide. Fast = tight, modern snap.", " ms");
     addKnob ("correction",  "Correction",   "How much of the pitch error to fix. Under 100% keeps some of the singer's natural pitch.", " %");
     addKnob ("humanize",    "Humanize",     "Lets small pitch wobbles and vibrato through, so the voice does not sound stepped or robotic.", " %");
+    addKnob ("formant",     "Formant",      "v2: keeps the voice's natural character when the pitch shifts. 100% preserves the formants (TD-PSOLA). Lower lets the tone shift with the pitch, like an old-school shifter.", " %");
 
     // Advanced chain sections (same order as the DSP)
     beginSection ("1  Clean Up", juce::Colour (0xff4fc3f7));
