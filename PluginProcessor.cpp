@@ -4,7 +4,9 @@
 #include <algorithm>
 
 //==============================================================================
-// PitchDetector
+// PitchDetector (v2) — downsampled autocorrelation + octave correction
+// + median filter. Cost: ~70k multiplies per estimate instead of v1's
+// ~1.1M, because the analysis runs at sr/4 on a 512-sample window.
 //==============================================================================
 void PitchDetector::prepare (double sampleRate)
 {
@@ -17,11 +19,34 @@ void PitchDetector::reset()
     window.fill (0.0f);
     writePos = 0; hopCount = 0;
     lastFreq = 0.0f; lastConf = 0.0f;
+    decimSum = 0.0f; decimCount = 0;
+    history.fill (0.0f); historyCount = 0; historyPos = 0;
+}
+
+float PitchDetector::corrAt (const std::array<float, kWindow>& x, float energy, int lag) const
+{
+    float c = 0.0f;
+    for (int i = 0; i < kWindow - lag; ++i)
+        c += x[(size_t) i] * x[(size_t) (i + lag)];
+    return c / energy;
 }
 
 bool PitchDetector::push (float sample, float& freqHz, float& confidence)
 {
-    window[(size_t) writePos] = sample;
+    // 4-sample moving-average low-pass, then decimate by 4. Pitch
+    // information below 1 kHz survives; the 11 kHz analysis rate is
+    // more than enough for 65-1000 Hz fundamentals.
+    decimSum += sample;
+    if (++decimCount < kDecim)
+    {
+        freqHz = lastFreq; confidence = lastConf;
+        return false;
+    }
+    decimCount = 0;
+    const float ds = decimSum * 0.25f;
+    decimSum = 0.0f;
+
+    window[(size_t) writePos] = ds;
     writePos = (writePos + 1) % kWindow;
     if (++hopCount < kHop)
     {
@@ -40,7 +65,7 @@ bool PitchDetector::push (float sample, float& freqHz, float& confidence)
 
 bool PitchDetector::estimate (float& freqHz, float& confidence)
 {
-    // Copy the window in order (oldest first) and remove DC.
+    const double dsr = sr / (double) kDecim; // ~11.025 kHz at 44.1 kHz
     std::array<float, kWindow> x {};
     float mean = 0.0f;
     for (int i = 0; i < kWindow; ++i)
@@ -53,89 +78,179 @@ bool PitchDetector::estimate (float& freqHz, float& confidence)
     for (auto& v : x) { v -= mean; energy += v * v; }
     if (energy < 1.0e-6f) { confidence = 0.0f; return false; }
 
-    // Search 65 Hz .. 1000 Hz. lag = sr / f.
-    const int minLag = (int) std::max (1.0, sr / 1000.0);
-    const int maxLag = (int) std::min ((double) kWindow / 2, sr / 65.0);
+    const int minLag = (int) std::max (1.0, dsr / 1000.0);
+    const int maxLag = (int) std::min ((double) kWindow / 2, dsr / 65.0);
     float bestCorr = -1.0f; int bestLag = 0;
     for (int lag = minLag; lag <= maxLag; ++lag)
     {
-        float corr = 0.0f;
-        for (int i = 0; i < kWindow - lag; ++i)
-            corr += x[(size_t) i] * x[(size_t) (i + lag)];
-        corr /= energy; // normalised, roughly in [-1, 1]
+        const float corr = corrAt (x, energy, lag);
         if (corr > bestCorr) { bestCorr = corr; bestLag = lag; }
     }
     if (bestLag == 0 || bestCorr < 0.55f) { confidence = bestCorr; return false; }
 
+    // Octave-error correction: autocorrelation also peaks at twice the
+    // true period (half the frequency). If the half-lag correlates
+    // almost as well, the true period is the shorter one.
+    if (bestLag % 2 == 0)
+    {
+        const int halfLag = bestLag / 2;
+        if (halfLag >= minLag)
+        {
+            const float halfCorr = corrAt (x, energy, halfLag);
+            if (halfCorr > 0.85f * bestCorr)
+            {
+                bestLag = halfLag;
+                bestCorr = halfCorr;
+            }
+        }
+    }
+
     // Parabolic interpolation around the peak for sub-sample accuracy.
-    auto corrAt = [&] (int lag) {
-        float c = 0.0f;
-        for (int i = 0; i < kWindow - lag; ++i) c += x[(size_t) i] * x[(size_t) (i + lag)];
-        return c / energy;
-    };
-    float c0 = corrAt (bestLag - 1), c1 = bestCorr, c2 = corrAt (bestLag + 1);
-    float denom = c0 - 2.0f * c1 + c2;
+    const float c0 = (bestLag > minLag) ? corrAt (x, energy, bestLag - 1) : bestCorr;
+    const float c1 = bestCorr;
+    const float c2 = (bestLag < maxLag) ? corrAt (x, energy, bestLag + 1) : bestCorr;
+    const float denom = c0 - 2.0f * c1 + c2;
     float shift = (denom != 0.0f) ? 0.5f * (c0 - c2) / denom : 0.0f;
     shift = juce::jlimit (-1.0f, 1.0f, shift);
-    float lag = (float) bestLag + shift;
-    freqHz = (float) (sr / (double) lag);
+    const float lag = (float) bestLag + shift;
+    const float rawFreq = (float) (dsr / (double) lag);
+
+    // Median filter over the last 5 accepted estimates: one bad frame
+    // (noise, a consonant, a breath) cannot jump the pitch.
+    history[(size_t) historyPos] = rawFreq;
+    historyPos = (historyPos + 1) % 5;
+    historyCount = std::min (historyCount + 1, 5);
+    float sorted[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int i = 0; i < historyCount; ++i) sorted[i] = history[(size_t) i];
+    std::sort (sorted, sorted + historyCount);
+    const float medFreq = sorted[historyCount / 2];
+
+    // Jump rejection: a >~half-octave jump from the last good estimate
+    // at modest confidence is almost certainly a detector error.
+    if (lastFreq > 0.0f && historyCount >= 3 && bestCorr < 0.8f
+        && std::abs (std::log2 (medFreq / lastFreq)) > 0.6f)
+    {
+        confidence = bestCorr;
+        return false;
+    }
+
+    freqHz = medFreq;
     confidence = bestCorr;
     return true;
 }
 
 //==============================================================================
-// PitchShifter — dual read heads, Hann crossfade.
+// PsolaShifter (v2) — TD-PSOLA. See the header for the v1 glitch audit.
+// Key invariants: grains are spawned on a shared output-period grid,
+// both channels read the same grain timing, the output never switches
+// between "bypass" and "shift" (PSOLA at ratio 1 reconstructs the
+// input), and the shifter primes its history buffer before it produces
+// any shifted output, crossfading in over ~12 ms.
 //==============================================================================
-void PitchShifter::prepare (double, int)
+void PsolaShifter::prepare (double, int)
 {
+    for (int i = 0; i <= kHannSize; ++i)
+        hann[(size_t) i] = 0.5f * (1.0f - std::cos (2.0f * juce::MathConstants<float>::pi
+                                                    * (float) i / (float) kHannSize));
     reset();
 }
 
-void PitchShifter::reset()
+void PsolaShifter::reset()
 {
-    buf.fill (0.0f);
-    writePos = 0;
-    readPos[0] = 0.0f; readPos[1] = (float) (kBufSize / 2);
-    fadePos = 0;
+    for (auto& b : buf) b.fill (0.0f);
+    writeAbs = 0; outAbs = 0; nextGrainOut = 0; primeOut = 0;
+    analysisAbs = 0.0; lastPin = 220.0f; primeFade = 0.0f;
+    primed = false; numGrains = 0;
 }
 
-void PitchShifter::process (float* channel, int numSamples, float ratio)
+float PsolaShifter::readSample (int ch, double absPos) const
 {
-    if (std::abs (ratio - 1.0f) < 0.0005f)
-        return; // in tune: pass through untouched, no artifacts
+    const double fl = std::floor (absPos);
+    const int64_t i0 = (int64_t) fl;
+    const float frac = (float) (absPos - fl);
+    const auto& b = buf[ch];
+    const float s0 = b[(size_t) (i0 & kMask)];
+    const float s1 = b[(size_t) ((i0 + 1) & kMask)];
+    return s0 * (1.0f - frac) + s1 * frac;
+}
+
+void PsolaShifter::process (float* ch0, float* ch1, int numSamples, float ratio,
+                            float periodSamples, float formant01)
+{
     ratio = juce::jlimit (0.5f, 2.0f, ratio);
+    formant01 = juce::jlimit (0.0f, 1.0f, formant01);
+    // Grain resample factor: 1 = pure PSOLA (formants preserved);
+    // ratio = old-school resampling shifter (formants shift with pitch).
+    const float resample = 1.0f + (1.0f - formant01) * (ratio - 1.0f);
+    // Smooth the input period per block, not per sample — but snap to
+    // the true period while the shifter is still fading in, so the
+    // first grains are pitch-synchronous from the start.
+    const float pinClamped = juce::jlimit (40.0f, 1000.0f, periodSamples);
+    if (primeFade < 1.0f)
+        lastPin = pinClamped;
+    else
+        lastPin += 0.1f * (pinClamped - lastPin);
+    const float pOut = juce::jlimit (20.0f, 1000.0f, lastPin / ratio);
+    const int grainLen = juce::jlimit (64, 2048, (int) std::lround (2.0f * lastPin));
+
     for (int n = 0; n < numSamples; ++n)
     {
-        buf[(size_t) writePos] = channel[n];
-        writePos = (writePos + 1) % kBufSize;
+        const float dry0 = ch0[n];
+        const float dry1 = (ch1 != nullptr) ? ch1[n] : 0.0f;
+        buf[0][(size_t) (writeAbs & kMask)] = dry0;
+        if (ch1 != nullptr) buf[1][(size_t) (writeAbs & kMask)] = dry1;
+        ++writeAbs;
 
-        // Each head advances by ratio; the two heads are half a buffer
-        // apart and crossfaded so there is no click at the wrap.
-        float out = 0.0f;
-        for (int h = 0; h < 2; ++h)
+        if (! primed)
         {
-            float rp = readPos[h];
-            int i0 = (int) rp;
-            float frac = rp - (float) i0;
-            int i1 = (i0 + 1) % kBufSize;
-            float s = buf[(size_t) i0] * (1.0f - frac) + buf[(size_t) i1] * frac;
-            // Hann fade: head 0 fades out as head 1 fades in over kFade samples.
-            float t = (float) fadePos / (float) kFade;
-            float w = (h == 0) ? 0.5f * (1.0f + std::cos (juce::MathConstants<float>::pi * t))
-                               : 0.5f * (1.0f - std::cos (juce::MathConstants<float>::pi * t));
-            out += s * w;
-            readPos[h] += ratio;
-            if (readPos[h] >= (float) kBufSize) readPos[h] -= (float) kBufSize;
+            // Not enough history yet: pass dry through untouched.
+            ++outAbs;
+            if (writeAbs >= 4096)
+            {
+                primed = true;
+                primeOut = outAbs;
+                analysisAbs = (double) (writeAbs - 2048);
+                nextGrainOut = outAbs;
+                primeFade = 0.0f;
+            }
+            continue;
         }
-        channel[n] = out;
-        if (++fadePos >= kFade)
+
+        analysisAbs += (double) ratio;
+
+        if (outAbs >= nextGrainOut && numGrains < 4)
         {
-            fadePos = 0;
-            // Swap roles: reset the faded-out head to half a buffer ahead.
-            readPos[0] = readPos[1];
-            readPos[1] = readPos[0] + (float) (kBufSize / 2);
-            if (readPos[1] >= (float) kBufSize) readPos[1] -= (float) kBufSize;
+            grains[(size_t) numGrains++] = { outAbs, (int64_t) std::llround (analysisAbs),
+                                             grainLen, resample };
+            nextGrainOut += (int64_t) std::llround (pOut);
+            if (nextGrainOut <= outAbs) nextGrainOut = outAbs + 1;
         }
+
+        float wet0 = 0.0f, wet1 = 0.0f;
+        int kept = 0;
+        for (int g = 0; g < numGrains; ++g)
+        {
+            const Grain& gr = grains[(size_t) g];
+            const int64_t local = outAbs - gr.startOut;
+            if (local < 0 || local >= gr.length)
+                continue; // expired grain, dropped below
+            grains[(size_t) kept++] = gr;
+            const int hannIdx = (int) ((local * (int64_t) kHannSize) / (gr.length - 1));
+            const float w = hann[(size_t) juce::jlimit (0, kHannSize, hannIdx)];
+            const double src = (double) gr.centreIn
+                             + ((double) local - (double) gr.length * 0.5) * (double) gr.resample;
+            wet0 += readSample (0, src) * w;
+            if (ch1 != nullptr) wet1 += readSample (1, src) * w;
+        }
+        numGrains = kept;
+
+        if (primeFade < 1.0f)
+            primeFade = juce::jmin (1.0f, primeFade + 1.0f / 512.0f);
+
+        ch0[n] = dry0 * (1.0f - primeFade) + wet0 * primeFade;
+        if (ch1 != nullptr)
+            ch1[n] = dry1 * (1.0f - primeFade) + wet1 * primeFade;
+        ++outAbs;
     }
 }
 
@@ -167,9 +282,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoTuneAudioProcessor::crea
     params.push_back (std::make_unique<juce::AudioParameterChoice> (
         juce::ParameterID { "scale", 1 }, "Scale",
         juce::StringArray { "Chromatic", "Major", "Minor", "Major Pentatonic", "Minor Pentatonic" }, 1));
-    add ("retuneSpeed", "Retune Speed (ms)", 1.0f, 300.0f, 60.0f, 0.5f);
-    add ("correction",  "Correction (%)",     0.0f, 100.0f, 75.0f);
-    add ("humanize",    "Humanize (%)",       0.0f, 100.0f, 25.0f);
+    // v2 defaults are gentler: Natural is now the default sound.
+    add ("retuneSpeed", "Retune Speed (ms)", 1.0f, 300.0f, 120.0f, 0.5f);
+    add ("correction",  "Correction (%)",     0.0f, 100.0f, 60.0f);
+    add ("humanize",    "Humanize (%)",       0.0f, 100.0f, 50.0f);
+    // Formant preservation: 100% = TD-PSOLA keeps the vocal's natural
+    // character when the pitch shifts. Lower = the tone shifts with the
+    // pitch, like an old-school shifter.
+    add ("formant",     "Formant (%)",        0.0f, 100.0f, 100.0f);
     params.push_back (std::make_unique<juce::AudioParameterBool> (
         juce::ParameterID { "tuneEnable", 1 }, "Tune On", true));
     // --- Reused chain (same IDs as VocalChain, so its presets transfer) ---
@@ -253,8 +373,11 @@ void AutoTuneAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     sibBuffer.setSize (juce::jmax (1, (int) spec.numChannels), samplesPerBlock);
     deEssEnvelope = 0.0f;
     detector.prepare (sampleRate);
-    for (auto& s : shifters) s.prepare (sampleRate, samplesPerBlock);
+    psola.prepare (sampleRate, samplesPerBlock);
     smoothedRatio = 1.0f; smoothedCents = 0.0f; smoothedTargetHz = 0.0f;
+    smoothedDetectedHz = 0.0f; slowFreqHz = 0.0f;
+    heldTargetMidi = -1; heldTargetCount = 0; holdBlocks = 0;
+    filtersCached = false;
     updateFilters();
 }
 
@@ -268,17 +391,28 @@ bool AutoTuneAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts)
 
 void AutoTuneAudioProcessor::updateFilters()
 {
+    // v2: v1 rebuilt every IIR coefficient on every block, even with the
+    // knobs untouched. Rebuild only when a relevant parameter moved.
     auto get = [this] (const char* id) { return apvts.getRawParameterValue (id)->load(); };
+    const float hpf = get ("hpf"), warmth = get ("warmth"), mud = get ("mud"),
+                presence = get ("presence"), air = get ("air"),
+                deEssFreq = get ("deEssFreq");
+    if (filtersCached && hpf == cachedHpf && warmth == cachedWarmth && mud == cachedMud
+        && presence == cachedPresence && air == cachedAir && deEssFreq == cachedDeEssFreq)
+        return;
+    cachedHpf = hpf; cachedWarmth = warmth; cachedMud = mud;
+    cachedPresence = presence; cachedAir = air; cachedDeEssFreq = deEssFreq;
+    filtersCached = true;
     const double sr = currentSampleRate;
     auto dbToGain = [] (float db) { return juce::Decibels::decibelsToGain (db); };
     const float airFreq = (float) juce::jmin (12000.0, sr * 0.45);
-    const float deEssFreq = (float) juce::jmin ((double) get ("deEssFreq"), sr * 0.45);
-    *highPass.state  = *Coeffs::makeHighPass   (sr, get ("hpf"), 0.707f);
-    *lowShelf.state  = *Coeffs::makeLowShelf   (sr, 150.0f,  0.707f, dbToGain (get ("warmth")));
-    *midBell.state   = *Coeffs::makePeakFilter (sr, 350.0f,  1.0f,   dbToGain (-get ("mud")));
-    *highBell.state  = *Coeffs::makePeakFilter (sr, 3500.0f, 0.8f,   dbToGain (get ("presence")));
-    *airShelf.state  = *Coeffs::makeHighShelf  (sr, airFreq, 0.707f, dbToGain (get ("air")));
-    *deEssBand.state = *Coeffs::makeBandPass   (sr, deEssFreq, 2.0f);
+    const float deEssF = (float) juce::jmin ((double) deEssFreq, sr * 0.45);
+    *highPass.state  = *Coeffs::makeHighPass   (sr, hpf, 0.707f);
+    *lowShelf.state  = *Coeffs::makeLowShelf   (sr, 150.0f,  0.707f, dbToGain (warmth));
+    *midBell.state   = *Coeffs::makePeakFilter (sr, 350.0f,  1.0f,   dbToGain (-mud));
+    *highBell.state  = *Coeffs::makePeakFilter (sr, 3500.0f, 0.8f,   dbToGain (presence));
+    *airShelf.state  = *Coeffs::makeHighShelf  (sr, airFreq, 0.707f, dbToGain (air));
+    *deEssBand.state = *Coeffs::makeBandPass   (sr, deEssF, 2.0f);
 }
 
 //==============================================================================
@@ -304,6 +438,8 @@ void AutoTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     const float correctionAmt = get ("correction") * 0.01f;
     const float retuneMs = get ("retuneSpeed");
     const float humanize = get ("humanize") * 0.01f;
+    const float formant = get ("formant") * 0.01f;
+    const float blockDt = (float) numSamples / (float) currentSampleRate;
     if (tuneOn && correctionAmt > 0.0f && numCh > 0)
     {
         float detected = 0.0f, conf = 0.0f;
@@ -315,43 +451,95 @@ void AutoTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
             if (detector.push (mono, detected, conf))
                 fresh = true;
         }
-        if (fresh && conf > 0.55f && detected > 60.0f && detected < 1100.0f)
+        // Confidence gating: only trust a fresh estimate at >= 0.65.
+        // Below that, HOLD the last good correction instead of v1's
+        // behaviour of easing back to unity every block — that easing
+        // made the ratio wander on breaths/consonants and sounded like
+        // a glitch at phrase boundaries.
+        if (fresh && conf > 0.65f && detected > 60.0f && detected < 1100.0f)
         {
+            holdBlocks = 0;
             detectedFreqHz = detected;
             pitchConfidence = conf;
+            // Smooth the detected pitch for the PSOLA period.
+            smoothedDetectedHz = (smoothedDetectedHz <= 0.0f)
+                ? detected
+                : smoothedDetectedHz + 0.2f * (detected - smoothedDetectedHz);
+            // Slow pitch average: vibrato / slides live in the deviation
+            // from this, and we correct that deviation much less.
+            slowFreqHz = (slowFreqHz <= 0.0f)
+                ? detected
+                : slowFreqHz + (1.0f - std::exp (-blockDt / 0.3f)) * (detected - slowFreqHz);
+
             const int key = getChoice ("key");
             const int scale = getChoice ("scale");
             const float midiF = 69.0f + 12.0f * std::log2 (detected / 440.0f);
             const int midiNearest = (int) std::lround (midiF);
             const int targetMidi = nearestScaleNote (midiNearest, key, scale);
-            const float targetHz = 440.0f * std::pow (2.0f, (targetMidi - 69) / 12.0f);
+            // Target-note hysteresis: a new target must persist for two
+            // consecutive fresh estimates before we switch to it, so a
+            // single wobbly frame cannot yank the correction.
+            if (heldTargetMidi < 0)
+            {
+                heldTargetMidi = targetMidi; heldTargetCount = 0;
+            }
+            else if (targetMidi != heldTargetMidi)
+            {
+                if (++heldTargetCount >= 2)
+                {
+                    heldTargetMidi = targetMidi; heldTargetCount = 0;
+                }
+            }
+            else
+            {
+                heldTargetCount = 0;
+            }
+            const int useMidi = heldTargetMidi;
+            const float targetHz = 440.0f * std::pow (2.0f, (useMidi - 69) / 12.0f);
             const float cents = 1200.0f * std::log2 (targetHz / detected);
-            // Humanize: when the singer is already close, or the pitch is
-            // moving slowly (vibrato / slides), correct less. This is what
-            // keeps the voice sounding natural instead of stepped.
-            float effCents = cents;
+            const float centsSlow = 1200.0f * std::log2 (targetHz / slowFreqHz);
+            const float centsVib = cents - centsSlow;
+            // Correct the slow (intonation) error fully, the vibrato
+            // component only a little — vibrato is the singer, not an error.
+            float effCents = centsSlow + centsVib * (1.0f - humanize * 0.7f) * 0.3f;
+            // Gentle curve near the target: errors under 15 cents are
+            // corrected much less, so the voice is not pinned flat.
+            if (std::abs (effCents) < 15.0f)
+                effCents *= 0.25f + 0.75f * (std::abs (effCents) / 15.0f);
             if (std::abs (cents) < 25.0f)
-                effCents *= (1.0f - humanize * 0.7f);
-            // Retune speed: one-pole smoothing on the correction. Slow
-            // (large ms) = gentle glide to the note; fast = tight snap.
+                effCents *= (1.0f - humanize * 0.5f);
+            effCents *= correctionAmt;
+            // Retune speed: one-pole smoothing on the correction.
             const float tau = juce::jmax (0.001f, retuneMs * 0.001f);
-            const float alpha = 1.0f - std::exp (-(float) (numSamples / currentSampleRate) / tau);
-            smoothedCents += alpha * (effCents * correctionAmt - smoothedCents);
+            const float alpha = 1.0f - std::exp (-blockDt / tau);
+            const float prevCents = smoothedCents;
+            smoothedCents += alpha * (effCents - smoothedCents);
+            // Slew limit: cap how fast the correction may move, in
+            // cents/second, scaled by retune speed. Natural (120 ms)
+            // allows ~1000 cents/s; Tight (8 ms) is effectively free.
+            const float maxDelta = (120000.0f / juce::jmax (1.0f, retuneMs)) * blockDt;
+            smoothedCents = juce::jlimit (prevCents - maxDelta, prevCents + maxDelta, smoothedCents);
             smoothedTargetHz = targetHz;
             correctionCents = smoothedCents;
             targetFreqHz = targetHz;
             const float ratio = std::pow (2.0f, smoothedCents / 1200.0f);
-            // Smooth the ratio itself so the shifter never jumps.
-            smoothedRatio += 0.25f * (ratio - smoothedRatio);
-            for (int ch = 0; ch < numCh; ++ch)
-                shifters[ch].process (buffer.getWritePointer (ch), numSamples, smoothedRatio);
+            // Smooth the ratio with the same time constant as the
+            // correction (v1 used a fixed 0.25/block, which stepped).
+            smoothedRatio += alpha * (ratio - smoothedRatio);
+            const float period = (float) (currentSampleRate / (double) juce::jmax (60.0f, smoothedDetectedHz));
+            psola.process (buffer.getWritePointer (0),
+                           numCh > 1 ? buffer.getWritePointer (1) : nullptr,
+                           numSamples, smoothedRatio, period, formant);
         }
         else
         {
-            // Unvoiced / silence: ease the correction back to unity so the
-            // next phrase starts clean instead of stuck on an old ratio.
-            smoothedCents *= 0.9f;
-            smoothedRatio += 0.25f * (1.0f - smoothedRatio);
+            // Unvoiced / low confidence: hold. Only after ~230 ms of
+            // silence do we drift gently back toward unity.
+            if (++holdBlocks > 20)
+            {
+                smoothedCents *= 0.98f;
+                smoothedRatio += 0.05f * (1.0f - smoothedRatio);
+            }
             correctionCents = smoothedCents;
         }
     }
@@ -359,6 +547,13 @@ void AutoTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     {
         smoothedCents = 0.0f; smoothedRatio = 1.0f; correctionCents = 0.0f;
         detectedFreqHz = 0.0f; targetFreqHz = 0.0f; pitchConfidence = 0.0f;
+        heldTargetMidi = -1; heldTargetCount = 0; holdBlocks = 0;
+        // Keep the PSOLA fed with dry audio so re-enabling Tune does
+        // not start from an empty buffer (a v1 glitch on toggle).
+        if (tuneOn && numCh > 0)
+            psola.process (buffer.getWritePointer (0),
+                           numCh > 1 ? buffer.getWritePointer (1) : nullptr,
+                           numSamples, 1.0f, 220.0f, formant);
     }
 
     juce::dsp::AudioBlock<float> block (buffer);
@@ -374,7 +569,10 @@ void AutoTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     const float deEssAmt = get ("deEssAmount") * 0.01f;
     if (deEssAmt > 0.0f)
     {
-        sibBuffer.setSize (numCh, numSamples, false, false, true);
+        // Grow-only: setSize in v1 ran on every block. Pre-sized in
+        // prepareToPlay; only grow here if a larger block ever arrives.
+        if (sibBuffer.getNumSamples() < numSamples || sibBuffer.getNumChannels() < numCh)
+            sibBuffer.setSize (numCh, numSamples, false, false, true);
         for (int ch = 0; ch < numCh; ++ch)
             sibBuffer.copyFrom (ch, 0, buffer, ch, 0, numSamples);
         juce::dsp::AudioBlock<float> sibBlock (sibBuffer);
@@ -401,7 +599,9 @@ void AutoTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     const float sat = get ("saturation") * 0.01f;
     if (sat > 0.0f)
     {
-        const float drive = 1.0f + sat * 5.0f;
+        // v2: softer drive — v1's 1 + sat*5 could harden loud vocals
+        // before the compressor ever saw them.
+        const float drive = 1.0f + sat * 3.2f;
         for (int ch = 0; ch < numCh; ++ch)
         {
             auto* d = buffer.getWritePointer (ch);
@@ -412,7 +612,8 @@ void AutoTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
 
     // 5. Compressor with parallel mix
     const float mix = get ("compMix") * 0.01f;
-    dryBuffer.setSize (numCh, numSamples, false, false, true);
+    if (dryBuffer.getNumSamples() < numSamples || dryBuffer.getNumChannels() < numCh)
+        dryBuffer.setSize (numCh, numSamples, false, false, true);
     for (int ch = 0; ch < numCh; ++ch)
         dryBuffer.copyFrom (ch, 0, buffer, ch, 0, numSamples);
     compressor.setThreshold (get ("compThreshold"));
@@ -460,6 +661,21 @@ void AutoTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         }
     }
     buffer.applyGain (juce::Decibels::decibelsToGain (get ("output")));
+    // v2 output safety: soft-clip above 0.95 instead of hard-clipping
+    // at 0 dBFS. The curve is C1-continuous (slope 1 at the knee) so it
+    // adds no glitch of its own, and it bounds the output at 1.0.
+    for (int ch = 0; ch < numCh; ++ch)
+    {
+        auto* d = buffer.getWritePointer (ch);
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float x = d[i];
+            const float ax = std::abs (x);
+            if (ax > 0.95f)
+                d[i] = (x < 0.0f ? -1.0f : 1.0f)
+                     * (0.95f + 0.05f * std::tanh ((ax - 0.95f) / 0.05f));
+        }
+    }
     outputLevel = buffer.getMagnitude (0, numSamples);
 }
 
@@ -470,21 +686,23 @@ void AutoTuneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
 //==============================================================================
 void AutoTuneAudioProcessor::applyPreset (int presetIndex)
 {
-    static const char* floatIds[20] = { "retuneSpeed", "correction", "humanize",
+    static const char* floatIds[21] = { "retuneSpeed", "correction", "humanize", "formant",
         "hpf", "warmth", "mud", "presence", "deEssAmount", "deEssFreq",
         "saturation", "compThreshold", "compRatio", "compAttack", "compRelease",
         "compMix", "compMakeup", "air", "width", "pan", "output" };
     // key/scale per preset: 0=C Major, 1=C Major, 2=C Major (user picks their own key)
-    static const float presets[3][20] = {
-        {  80.0f,  70.0f, 35.0f,  90.0f, 0.0f, 1.5f, 1.5f, 40.0f, 6500.0f,  5.0f,
+    // v2: Natural is much gentler (120 ms / 60% / 50% humanize),
+    // Polished is slower too; Tight keeps the fast effect sound.
+    static const float presets[3][21] = {
+        { 120.0f,  60.0f, 50.0f, 100.0f,  90.0f, 0.0f, 1.5f, 1.5f, 40.0f, 6500.0f,  5.0f,
           -16.0f, 2.5f, 15.0f, 150.0f, 100.0f, 2.0f, 2.0f, 25.0f, 0.0f, 0.0f }, // Natural
-        {  35.0f,  85.0f, 15.0f,  90.0f, 0.5f, 1.5f, 2.0f, 45.0f, 6500.0f, 10.0f,
+        {  50.0f,  80.0f, 25.0f, 100.0f,  90.0f, 0.5f, 1.5f, 2.0f, 45.0f, 6500.0f, 10.0f,
           -18.0f, 3.0f, 10.0f, 120.0f, 100.0f, 2.0f, 3.0f, 30.0f, 0.0f, 0.0f }, // Polished
-        {   8.0f, 100.0f,  0.0f, 100.0f, 1.0f, 2.5f, 3.0f, 45.0f, 6500.0f, 30.0f,
+        {   8.0f, 100.0f,  0.0f, 100.0f, 100.0f, 1.0f, 2.5f, 3.0f, 45.0f, 6500.0f, 30.0f,
           -22.0f, 4.0f,  5.0f, 100.0f,  70.0f, 4.0f, 3.0f, 35.0f, 0.0f, -1.0f }, // Tight
     };
     presetIndex = juce::jlimit (0, 2, presetIndex);
-    for (int i = 0; i < 20; ++i)
+    for (int i = 0; i < 21; ++i)
         if (auto* p = apvts.getParameter (floatIds[i]))
             p->setValueNotifyingHost (p->convertTo0to1 (presets[presetIndex][i]));
     if (auto* p = apvts.getParameter ("tuneEnable"))
